@@ -1,0 +1,34 @@
+[package]
+name = "agent-harness"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+authors = ["Seokhwan An"]
+description = "Fail-closed policy guard, cross-platform AI worker supervisor, multi-model fallback router, and reproducible pass^k eval harness in zero-unsafe Rust."
+license = "MIT"
+repository = "https://github.com/wndi1130-dot/agent-harness-rs"
+homepage = "https://github.com/wndi1130-dot/agent-harness-rs"
+readme = "README.md"
+keywords = ["ai-agents", "harness", "policy", "supervisor", "evals"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

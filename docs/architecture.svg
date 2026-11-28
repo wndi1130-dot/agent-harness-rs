@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-label="agent-harness-rs system architecture">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b101b"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="accentEmerald" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+    <linearGradient id="accentAmber" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="accentRose" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f43f5e"/>
+      <stop offset="100%" stop-color="#ec4899"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <style>
+      .title { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 20px; font-weight: 700; fill: #f8fafc; }
+      .subtitle { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12px; fill: #94a3b8; }
+      .card-title { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; font-weight: 700; fill: #f1f5f9; }
+      .card-sub { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; fill: #94a3b8; }
+      .item { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; fill: #cbd5e1; }
+      .badge { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10px; font-weight: 600; fill: #e2e8f0; }
+      .edge-label { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <!-- Outer container -->
+  <rect x="0" y="0" width="1120" height="560" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="42" class="title">agent-harness-rs  —  Fail-Closed Runtime Architecture</text>
+  <text x="36" y="62" class="subtitle">Zero-unsafe Rust 2021 · Pure std + serde · Deterministic State Machines · Cross-Platform Windows / Linux / macOS</text>
+
+  <!-- Top badges -->
+  <rect x="816" y="26" width="128" height="24" rx="12" fill="#0f172a" stroke="#10b981" stroke-width="1"/>
+  <text x="880" y="42" text-anchor="middle" class="badge" fill="#34d399">unsafe_code = forbid</text>
+  <rect x="954" y="26" width="130" height="24" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-width="1"/>
+  <text x="1019" y="42" text-anchor="middle" class="badge" fill="#7dd3fc">pass^5 = 100.00%</text>
+
+  <!-- Divider -->
+  <line x1="36" y1="80" x2="1084" y2="80" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Left column: Agent Clients -->
+  <rect x="36" y="112" width="196" height="164" rx="12" fill="#131c2e" stroke="#334155" stroke-width="1.5"/>
+  <rect x="36" y="112" width="196" height="5" rx="2.5" fill="url(#accentBlue)"/>
+  <text x="52" y="140" class="card-title">Agent Clients &amp; Hooks</text>
+  <text x="52" y="158" class="card-sub">JSON over stdin / CLI</text>
+  <text x="52" y="186" class="item">• Claude Code Hooks</text>
+  <text x="52" y="206" class="item">• Codex CLI / Workers</text>
+  <text x="52" y="226" class="item">• CI / Eval Pipelines</text>
+  <text x="52" y="254" class="edge-label">Exit 0 = Allow · Exit 2 = Block</text>
+
+  <!-- Left bottom: Injectable Boundaries -->
+  <rect x="36" y="308" width="196" height="148" rx="12" fill="#131c2e" stroke="#334155" stroke-width="1.5"/>
+  <text x="52" y="336" class="card-title">Deterministic Core</text>
+  <text x="52" y="354" class="card-sub">src/clock.rs · src/hash.rs</text>
+  <text x="52" y="382" class="item">• Clock trait (Fake/Sys)</text>
+  <text x="52" y="402" class="item">• ProcessProbe trait</text>
+  <text x="52" y="422" class="item">• FIPS 180-4 SHA-256</text>
+  <text x="52" y="442" class="item">• Zero unwrap/expect</text>
+
+  <!-- Center-Top: Policy Engine -->
+  <rect x="284" y="102" width="388" height="184" rx="12" fill="#131c2e" stroke="#f43f5e" stroke-width="1.5"/>
+  <rect x="284" y="102" width="388" height="5" rx="2.5" fill="url(#accentRose)"/>
+  <text x="302" y="130" class="card-title">1. Fail-Closed Policy Engine</text>
+  <text x="558" y="130" class="card-sub">src/policy/</text>
+  <text x="302" y="156" class="item">[R1] secret_redaction  — API keys, Bearer, PEM, OS paths</text>
+  <text x="302" y="176" class="item">[R2] shell_footgun     — rm -rf /, git reset, taskkill /IM</text>
+  <text x="302" y="196" class="item">[R3] artifact_open_gate— Empty → Written → Opened → Verified</text>
+  <text x="302" y="216" class="item">[R4] egress_budget     — Call / byte / cost / host allowlist</text>
+  <text x="302" y="236" class="item">[R5] lang_policy       — Hard-block undeclared non-Rust</text>
+  <rect x="302" y="250" width="352" height="24" rx="6" fill="#1e1b2e" stroke="#fb7185" stroke-width="0.8"/>
+  <text x="478" y="266" text-anchor="middle" class="badge" fill="#fda4af">Malformed JSON or unknown state → Block + SHA-256 audit</text>
+
+  <!-- Center-Bottom: Supervisor -->
+  <rect x="284" y="308" width="388" height="184" rx="12" fill="#131c2e" stroke="#10b981" stroke-width="1.5"/>
+  <rect x="284" y="308" width="388" height="5" rx="2.5" fill="url(#accentEmerald)"/>
+  <text x="302" y="336" class="card-title">2. Worker Lifecycle Supervisor</text>
+  <text x="530" y="336" class="card-sub">src/supervisor/</text>
+  <text x="302" y="362" class="item">• Admission: free_mb ≥ req + running_growth + floor</text>
+  <text x="302" y="382" class="item">• Identity: (PID, started_at_ms, cmd_sha256) verify</text>
+  <text x="302" y="402" class="item">• Race: exit vs wall_timeout vs idle_timeout vs cancel</text>
+  <text x="302" y="422" class="item">• Reap: guaranteed kill() + wait() → 0 orphan leaks</text>
+  <text x="302" y="442" class="item">• Store: .tmp → sync_all() → atomic rename + idempotent</text>
+  <rect x="302" y="456" width="352" height="24" rx="6" fill="#0f2523" stroke="#34d399" stroke-width="0.8"/>
+  <text x="478" y="472" text-anchor="middle" class="badge" fill="#6ee7b7">PID reused? Never kill → StalePidReconciled (0% false kill)</text>
+
+  <!-- Right-Top: Multi-Model Fallback Router -->
+  <rect x="724" y="102" width="360" height="184" rx="12" fill="#131c2e" stroke="#f59e0b" stroke-width="1.5"/>
+  <rect x="724" y="102" width="360" height="5" rx="2.5" fill="url(#accentAmber)"/>
+  <text x="742" y="130" class="card-title">3. Multi-Model Fallback Router</text>
+  <text x="990" y="130" class="card-sub">src/router/</text>
+  <text x="742" y="156" class="item">Slot 1: claude-opus    [Closed | Open | HalfOpen]</text>
+  <text x="742" y="176" class="item">Slot 2: codex-primary  [Auto-failover on 402/429]</text>
+  <text x="742" y="196" class="item">Slot 3: deepseek-worker[Capability + ctx filter]</text>
+  <text x="742" y="216" class="item">Slot 4: gemini-fast    [Long-context fallback]</text>
+  <text x="742" y="236" class="item">Receipt: canonical fields + SHA-256 digest</text>
+  <rect x="742" y="250" width="324" height="24" rx="6" fill="#271f13" stroke="#fbbf24" stroke-width="0.8"/>
+  <text x="904" y="266" text-anchor="middle" class="badge" fill="#fcd34d">All slots depleted → Fail-closed None + audit trail</text>
+
+  <!-- Right-Bottom: Eval & Benchmark Harness -->
+  <rect x="724" y="308" width="360" height="184" rx="12" fill="#131c2e" stroke="#38bdf8" stroke-width="1.5"/>
+  <rect x="724" y="308" width="360" height="5" rx="2.5" fill="url(#accentBlue)"/>
+  <text x="742" y="336" class="card-title">4. Reproducible Eval &amp; Bench</text>
+  <text x="994" y="336" class="card-sub">src/evals/</text>
+  <text x="742" y="362" class="item">• pass@k unbiased estimator + pass^k consistency</text>
+  <text x="742" y="382" class="item">• 26 fault-injection scenarios × k trials</text>
+  <text x="742" y="402" class="item">• 5 release microbenchmarks (p50/p95/p99 µs)</text>
+  <text x="742" y="422" class="item">• Real OS probe-child timeout reap verification</text>
+  <text x="742" y="442" class="item">• Exports: results.json + BENCHMARK_REPORT.md</text>
+  <rect x="742" y="456" width="324" height="24" rx="6" fill="#0f1e33" stroke="#38bdf8" stroke-width="0.8"/>
+  <text x="904" y="472" text-anchor="middle" class="badge" fill="#7dd3fc">agent-harness eval --out evals/BENCHMARK_REPORT.md</text>
+
+  <!-- Connectors -->
+  <line x1="232" y1="188" x2="280" y2="188" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <text x="256" y="179" text-anchor="middle" class="edge-label">stdin</text>
+
+  <line x1="232" y1="382" x2="280" y2="382" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <line x1="478" y1="286" x2="478" y2="304" stroke="#10b981" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <text x="518" y="299" class="edge-label">allowed tool</text>
+
+  <line x1="672" y1="194" x2="720" y2="194" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <text x="696" y="185" text-anchor="middle" class="edge-label">route</text>
+
+  <line x1="672" y1="400" x2="720" y2="400" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <text x="696" y="391" text-anchor="middle" class="edge-label">verify</text>
+
+  <line x1="904" y1="286" x2="904" y2="304" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+
+  <!-- Footer strip -->
+  <rect x="36" y="512" width="1048" height="30" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="560" y="531" text-anchor="middle" class="card-sub">Built from real production agent failures · Every guardrail maps 1:1 to a measured incident in docs/FAILURE_ATLAS.md</text>
+</svg>
