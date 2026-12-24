@@ -2,7 +2,7 @@
 name = "agent-harness"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 authors = ["Seokhwan An"]
 description = "Fail-closed policy guard, cross-platform AI worker supervisor, multi-model fallback router, and reproducible pass^k eval harness in zero-unsafe Rust."
 license = "MIT"

@@ -87,12 +87,10 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut state = INITIAL_HASH;
     let total_bit_len = (data.len() as u64).wrapping_mul(8);
 
-    let mut chunks = data.chunks_exact(64);
-    for block in &mut chunks {
+    let (chunks, rem) = data.as_chunks::<64>();
+    for block in chunks {
         compress(&mut state, block);
     }
-
-    let rem = chunks.remainder();
     let mut padded = [0u8; 128];
     padded[..rem.len()].copy_from_slice(rem);
     padded[rem.len()] = 0x80;
@@ -128,8 +126,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 fn compress(state: &mut [u32; 8], block: &[u8]) {
     let mut w = [0u32; 64];
-    for (i, chunk) in block.chunks_exact(4).take(16).enumerate() {
-        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (i, chunk) in block.as_chunks::<4>().0.iter().take(16).enumerate() {
+        w[i] = u32::from_be_bytes(*chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
