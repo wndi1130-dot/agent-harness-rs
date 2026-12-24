@@ -135,7 +135,7 @@ To use it as a Claude Code hook, run `cargo install --path .` once and add this 
 ```
 
 - On a block the reason is also written to stderr, which is what Claude Code shows the model on exit code `2`.
-- Tools outside the built-in list are blocked. Permit read-only ones by name with `--allow-tool`; a trailing `*` matches a prefix (`mcp__github__*`). Naming a shell, write, or dispatch tool does not switch off its own checks.
+- Tools outside the built-in list are blocked. Permit read-only ones by name with `--allow-tool`; a trailing `*` matches a prefix. A prefix such as `mcp__github__*` also permits that server's write tools, so list read-only names one by one (`mcp__github__get_issue`). Naming a shell, write, or dispatch tool does not switch off its own checks.
 - A `# rust-exception: <category> <reason>` header only counts when the operator also passes `--allow-lang-exception <category>`.
 
 #### 2. Linear-Time Secret & Path Redaction

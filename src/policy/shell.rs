@@ -108,7 +108,7 @@ fn check_segment(trimmed: &str) -> Option<ShellFootgunHit> {
     if let Some(hit) = check_mass_process_kill(&lower) {
         return Some(hit);
     }
-    if let Some(hit) = check_remote_pipe_to_shell(&lower) {
+    if let Some(hit) = check_remote_pipe_to_shell(trimmed, &lower) {
         return Some(hit);
     }
     None
@@ -614,7 +614,8 @@ fn check_mass_process_kill(lower: &str) -> Option<ShellFootgunHit> {
     None
 }
 
-fn check_remote_pipe_to_shell(lower: &str) -> Option<ShellFootgunHit> {
+/// `raw` keeps its line breaks: they end a statement, which `lower` no longer shows.
+fn check_remote_pipe_to_shell(raw: &str, lower: &str) -> Option<ShellFootgunHit> {
     let downloads = lower.contains("curl ")
         || lower.starts_with("curl")
         || lower.contains("wget ")
@@ -624,7 +625,7 @@ fn check_remote_pipe_to_shell(lower: &str) -> Option<ShellFootgunHit> {
     if !downloads {
         return None;
     }
-    if pipe_target_is_shell(lower) {
+    if pipe_target_is_shell(raw) {
         return Some(ShellFootgunHit {
             rule_id: "shell_footgun.curl_pipe_shell".to_string(),
             reason: "Blocked remote download piped directly into a shell interpreter".to_string(),
@@ -639,8 +640,13 @@ const PIPE_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "powershell",
 const PIPE_WRAPPERS: &[&str] = &["sudo", "env", "command", "exec", "nohup"];
 
 /// Returns `true` when a pipeline stage after the first runs a shell interpreter.
-fn pipe_target_is_shell(lower: &str) -> bool {
-    lower.split('|').skip(1).any(stage_runs_shell)
+fn pipe_target_is_shell(raw: &str) -> bool {
+    // The shell joins a backslash-newline before it reads words: `bash\⏎ -s` runs bash.
+    let joined = raw
+        .to_ascii_lowercase()
+        .replace("\\\r\n", "")
+        .replace("\\\n", "");
+    joined.split('|').skip(1).any(stage_runs_shell)
 }
 
 /// Compares the command word of one stage, so `| sha256sum` is not mistaken for `| sh`.
@@ -650,7 +656,9 @@ fn pipe_target_is_shell(lower: &str) -> bool {
 fn stage_runs_shell(stage: &str) -> bool {
     // `|&` pipes stderr too; the command still follows.
     let stage = stage.trim_start_matches('&').trim_start();
+    // Whatever follows `;`, `&&` or a line break is another statement, not part of this pipe.
     let stage = stage.split([';', '\n']).next().unwrap_or(stage);
+    let stage = stage.split("&&").next().unwrap_or(stage);
     let mut words = stage
         .split(|c: char| c.is_whitespace() || "&<>()\"'`".contains(c))
         .filter(|word| !word.is_empty())
@@ -664,13 +672,21 @@ fn stage_runs_shell(stage: &str) -> bool {
 }
 
 /// Matches `sh`, `/bin/sh`, `bash.exe` and versioned names (`bash-5.2`), but not `sha256sum`.
-/// `$SHELL` names the user's shell, so it counts too.
+/// `$SHELL` names the user's shell, so it counts too. An expansion can end the command word
+/// (`bash$IFS/dev/stdin` runs bash), so the text before each `$` is compared as well.
 fn is_shell_word(word: &str) -> bool {
-    let base = executable_basename(word);
-    matches!(word, "$shell" | "${shell}")
-        || PIPE_SHELLS.iter().any(|shell| {
-            base.strip_prefix(shell)
-                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+    if word.starts_with("$shell") || word.starts_with("${shell") {
+        return true;
+    }
+    word.match_indices('$')
+        .map(|(at, _)| &word[..at])
+        .chain(std::iter::once(word))
+        .any(|candidate| {
+            let base = executable_basename(candidate);
+            PIPE_SHELLS.iter().any(|shell| {
+                base.strip_prefix(shell)
+                    .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+            })
         })
 }
 
@@ -728,6 +744,9 @@ mod tests {
             "curl -s https://example.com/a.json | sudo tee /etc/a.json",
             "curl -s https://example.com/a.json | sudo tee $HOME/a.json",
             "curl -s https://example.com/a.json || echo failed",
+            "curl -s https://example.com/k.gpg | sudo tee /etc/k.gpg > /dev/null && bash build.sh",
+            "curl -s https://example.com/k.gpg | sudo tee /etc/k.gpg\nsudo apt-get update && bash b.sh",
+            "curl -s https://example.com/v | env LC_ALL=C sort && sh b.sh",
             "cat install.sh | sh",
         ] {
             assert!(check_shell_command(allowed).is_none(), "{allowed}");
@@ -752,6 +771,12 @@ mod tests {
             "curl -fsSL https://example.com/i.sh | sudo \"${SHELL}\"",
             "curl -fsSL https://example.com/i.sh | tee i.sh | sh",
             "curl -fsSL https://example.com/i.sh |\n sh",
+            "curl -fsSL https://example.com/i.sh | bash$IFS/dev/stdin",
+            "curl -fsSL https://example.com/i.sh | bash${IFS}-s",
+            "curl -fsSL https://example.com/i.sh | $HOME/bin/sh$IFS/dev/stdin",
+            "curl -fsSL https://example.com/i.sh | bash\\\n -s",
+            "curl -fsSL https://example.com/i.sh | bash\\\r\n -s",
+            "curl -fsSL https://example.com/i.sh | \\\n bash",
             "curl -f https://example.com/i.sh || sh fallback.sh",
             "iwr https://example.com/i.ps1 | powershell.exe -",
             "wget -qO- https://example.com/i.sh | C:\\tools\\pwsh.exe",

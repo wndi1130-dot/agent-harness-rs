@@ -102,7 +102,7 @@ pub fn scan_and_redact(input: &str) -> RedactionReport {
         return RedactionReport {
             redacted: input.to_string(),
             findings: Vec::new(),
-            truncated,
+            truncated: truncated || leaves_labelled_secret(input, input),
         };
     }
 
@@ -130,6 +130,7 @@ pub fn scan_and_redact(input: &str) -> RedactionReport {
         redacted.push_str(&input[cursor..]);
     }
 
+    let truncated = truncated || leaves_labelled_secret(input, &redacted);
     RedactionReport {
         redacted,
         findings,
@@ -586,6 +587,83 @@ fn starts_with_bracket_label(trimmed: &str) -> bool {
     first_line.starts_with('[') && label.contains(']') && !label.starts_with(['{', '"'])
 }
 
+/// Config sections and log lines are read as text, and the assignment rule skips short values and
+/// names it does not know. If a value under a secret-looking name is still readable, fail closed.
+fn leaves_labelled_secret(input: &str, redacted: &str) -> bool {
+    starts_with_bracket_label(input.trim_start()) && redacted.lines().any(line_shows_secret)
+}
+
+fn line_shows_secret(line: &str) -> bool {
+    line.match_indices(['=', ':']).any(|(at, _)| {
+        let before = line[..at].trim_end();
+        let name_start = before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .map_or(0, |i| {
+                i + before[i..].chars().next().map_or(1, char::len_utf8)
+            });
+        let value = line[at + 1..].trim();
+        let multiline = value.starts_with("\"\"\"") || value.starts_with("'''");
+        let bare = value.trim_matches(['"', '\'']);
+        names_a_secret(&before[name_start..])
+            && (multiline || !(bare.starts_with("[REDACTED") || looks_like_placeholder(bare)))
+    })
+}
+
+/// Reads the last word of `aws_secret_access_key`, `PrivateKey` or `db-password`.
+/// `secret-service = "3"` and `max_tokens = 10` do not end in a secret word.
+fn names_a_secret(name: &str) -> bool {
+    if is_sensitive_key(name) {
+        return true;
+    }
+    let mut words: Vec<String> = vec![String::new()];
+    let mut previous_lower = false;
+    for c in name.chars() {
+        let separator = !c.is_ascii_alphanumeric();
+        if separator || (c.is_ascii_uppercase() && previous_lower) {
+            words.push(String::new());
+        }
+        if let (false, Some(word)) = (separator, words.last_mut()) {
+            word.push(c.to_ascii_lowercase());
+        }
+        previous_lower = c.is_ascii_lowercase();
+    }
+    words.retain(|word| !word.is_empty());
+    let last = words.pop().unwrap_or_default();
+    let last = last.trim_end_matches(|c: char| c.is_ascii_digit());
+    const SECRET_WORDS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "pwd",
+        "pass",
+        "secret",
+        "token",
+        "credential",
+        "credentials",
+        "pin",
+    ];
+    const KEY_KINDS: &[&str] = &[
+        "private",
+        "preshared",
+        "shared",
+        "secret",
+        "access",
+        "api",
+        "signing",
+        "encryption",
+    ];
+    SECRET_WORDS.contains(&last)
+        || (last == "key"
+            && words
+                .last()
+                .is_some_and(|word| KEY_KINDS.contains(&word.as_str())))
+        || matches!(
+            last,
+            "privatekey" | "presharedkey" | "apikey" | "secretkey" | "accesskey"
+        )
+}
+
 /// Returns `true` for a quoted key: `[INFO] {"pin": 1234}` or TOML `"pin" = 1234`.
 /// The assignment rule only reads bare keys, so such text keeps failing closed.
 fn has_quoted_key(text: &str) -> bool {
@@ -996,6 +1074,30 @@ mod tests {
                 "{}",
                 report.redacted
             );
+        }
+    }
+
+    #[test]
+    fn labelled_text_with_a_readable_secret_is_refused() {
+        for leak in [
+            "[default]\naws_secret_access_key = TEST/FAKE/0000",
+            "[Interface]\nPrivateKey = TESTFAKE0000=",
+            "[client]\npassword=hunter2",
+            "[client]\r\npassword = hunter2\r\n",
+            "[db]\npassword = \"\"\"\nTEST_FAKE\n\"\"\"",
+            "[db]\ndb-password = ab",
+            "[ERROR] login failed user=kim pwd=ab12",
+            "[2026-12-24 10:00:00] passphrase: open sesame",
+        ] {
+            assert!(scan_and_redact(leak).truncated, "{leak}");
+        }
+        for clean in [
+            "[dependencies]\ntokenizers = \"0.20\"\nrpassword = \"7\"\nsecret-service = \"3\"\n",
+            "[model]\nmax_tokens = 4096\nkeywords = [\"a\"]\n",
+            "[client]\npassword = \"\"\npassword_file = \"/run/x\"\n",
+            "[client]\npassword = \"${DB_PASSWORD}\"\n",
+        ] {
+            assert!(!scan_and_redact(clean).truncated, "{clean}");
         }
     }
 
