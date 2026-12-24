@@ -90,9 +90,23 @@ pub fn evaluate_admission(
         };
     }
 
-    let min_host_required = request
+    if snapshot.total_mb == 0 || snapshot.free_mb > snapshot.total_mb {
+        return AdmissionDecision::Reject {
+            reason: format!(
+                "invalid host memory snapshot (free {} MiB, total {} MiB)",
+                snapshot.free_mb, snapshot.total_mb
+            ),
+        };
+    }
+
+    let Some(min_host_required) = request
         .requested_mem_mb
-        .saturating_add(snapshot.safety_floor_mb);
+        .checked_add(snapshot.safety_floor_mb)
+    else {
+        return AdmissionDecision::Reject {
+            reason: "requested_mem_mb + safety_floor_mb overflowed u64".to_string(),
+        };
+    };
     if min_host_required > snapshot.total_mb {
         return AdmissionDecision::Reject {
             reason: format!(
@@ -102,14 +116,21 @@ pub fn evaluate_admission(
         };
     }
 
-    let running_growth_headroom_mb: u64 = running
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.unrealized_growth_mb()));
+    let mut running_growth_headroom_mb = 0u64;
+    for res in running {
+        let Some(sum) = running_growth_headroom_mb.checked_add(res.unrealized_growth_mb()) else {
+            return AdmissionDecision::Reject {
+                reason: "running memory headroom overflowed u64".to_string(),
+            };
+        };
+        running_growth_headroom_mb = sum;
+    }
 
-    let total_needed_mb = request
-        .requested_mem_mb
-        .saturating_add(running_growth_headroom_mb)
-        .saturating_add(snapshot.safety_floor_mb);
+    let Some(total_needed_mb) = min_host_required.checked_add(running_growth_headroom_mb) else {
+        return AdmissionDecision::Reject {
+            reason: "total required memory overflowed u64".to_string(),
+        };
+    };
 
     if snapshot.free_mb >= total_needed_mb {
         AdmissionDecision::Admit {

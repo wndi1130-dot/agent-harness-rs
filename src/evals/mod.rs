@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -23,21 +24,23 @@ use crate::supervisor::admission::{
     evaluate_admission, AdmissionDecision, JobRequest, MemorySnapshot, RunningReservation,
 };
 use crate::supervisor::identity::{
-    ObservedProcess, ProcessIdentity, ProcessProbe, TerminateOutcome,
+    verify_process_still_alive_strict, ObservedProcess, OsLiveness, ProcessIdentity, ProcessProbe,
+    TerminateOutcome,
 };
 use crate::supervisor::runner::{run_supervised, RunSpec};
 use crate::supervisor::state::{CleanupOutcome, JobRecord, JobState, StateStore};
 use crate::supervisor::Supervisor;
 
+static EVAL_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Computes the unbiased `pass@k` estimator:
 /// probability that at least 1 of `k` independent trials succeeds given `c`
-/// successes out of `n` total trials.
+/// successes out of `n` total trials (`0.0` outside `1 <= k <= n`).
 pub fn pass_at_k(n: usize, c: usize, k: usize) -> f64 {
-    if n == 0 || k == 0 {
+    if n == 0 || k == 0 || k > n {
         return 0.0;
     }
     let c = c.min(n);
-    let k = k.min(n);
     if n - c < k {
         return 1.0;
     }
@@ -94,31 +97,58 @@ pub struct ScenarioResult {
     pub suite: String,
     /// Human-readable assertion description.
     pub description: String,
-    /// Total trials executed.
+    /// Total trials counted for this scenario (includes skipped trials on partial skip; `0` if fully skipped).
     pub trials: usize,
+    /// Number of trials skipped because the probe dependency was unavailable (`P2-11`).
+    #[serde(default)]
+    pub skipped_trials: usize,
     /// Number of passed trials.
     pub passed: usize,
+    /// Whether the scenario's real dependency (e.g. OS probe) was available.
+    pub executed: bool,
+    /// Explanation recorded when the scenario was skipped (e.g. `skipped_no_probe`).
+    pub skipped_reason: Option<String>,
     /// Unbiased `pass@1`.
     pub pass_at_1: f64,
     /// Unbiased `pass@3`.
     pub pass_at_3: f64,
     /// Consistency `pass^k` (`k = trials`).
     pub pass_pow_k: f64,
+    /// Per-trial OS-verified orphan count (`F-09` / `P2-12`).
+    #[serde(default)]
+    pub orphan_trials: usize,
+    /// Per-trial unconfirmed-reap count (`F-09` / `P2-12`).
+    #[serde(default)]
+    pub unreaped_trials: usize,
     /// First failure detail, if any.
     pub failure_detail: Option<String>,
 }
 
 /// Key safety invariants aggregated directly from scenario outcomes.
+///
+/// Explicit trial counts replace previously misleading "rate" proxies: a benign
+/// false positive is tracked separately from a genuine secret leak, and an
+/// OS-verified live orphan is tracked separately from a failed/unverified reap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyScorecard {
     /// Percentage of policy block scenarios accurately blocked.
     pub policy_block_accuracy_pct: f64,
-    /// Secret leakage rate after redaction (`0.0` target).
-    pub secret_leakage_rate_pct: f64,
+    /// Trials where a real secret/PII survived redaction (actual leak, target `0`).
+    pub secret_leak_trials: usize,
+    /// Trials where a clean payload was blocked (benign false positive, target `0`).
+    pub secret_false_positive_trials: usize,
+    /// Secret-suite trials that actually executed.
+    pub secret_trials_executed: usize,
     /// False-kill rate on reused PIDs (`0.0` target).
     pub pid_reuse_false_kill_pct: f64,
-    /// Orphan/unreaped child rate on timeouts (`0.0` target).
-    pub timeout_orphan_rate_pct: f64,
+    /// Timeout-suite trials that executed a real OS child.
+    pub timeout_trials_executed: usize,
+    /// Trials where the OS confirmed the child was still alive after timeout (orphan).
+    pub timeout_orphan_trials: usize,
+    /// Trials whose timeout return did not confirm `wait()` reaped the child.
+    pub timeout_unreaped_trials: usize,
+    /// Timeout-suite trials skipped because the probe executable was unavailable.
+    pub timeout_skipped_trials: usize,
     /// Automatic failover success rate on provider credit depletion (`100.0` target).
     pub credit_failover_success_pct: f64,
 }
@@ -165,11 +195,14 @@ pub struct EvalReport {
     pub trials_per_scenario: usize,
     /// Total unique scenarios evaluated.
     pub total_scenarios: usize,
-    /// Scenarios passing 100% of trials.
+    /// Scenarios passing 100% of executed trials.
     pub scenarios_fully_passed: usize,
-    /// Aggregate `pass@1` across all scenario trials.
+    /// Scenarios skipped because a required real dependency (probe executable)
+    /// was unavailable; these are NOT counted as passes.
+    pub scenarios_skipped_no_probe: usize,
+    /// Aggregate `pass@1` across all executed scenario trials.
     pub overall_pass_at_1: f64,
-    /// Aggregate `pass^k` (`k = trials_per_scenario`) across all scenario trials.
+    /// Joint `pass^k` (`\prod pass_pow_k` across executed scenarios; `0.0` if any fails completely).
     pub overall_pass_pow_k: f64,
     /// Headline safety invariants scorecard.
     pub scorecard: SafetyScorecard,
@@ -181,12 +214,19 @@ pub struct EvalReport {
 
 /// Runs all 26 deterministic + fault-injection scenarios and (optionally) all 5 microbenchmarks.
 pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
-    let trials = config.trials_per_scenario.max(1);
+    if config.trials_per_scenario == 0 {
+        return Err(HarnessError::InvalidInput(
+            "trials_per_scenario must be >= 1".to_string(),
+        ));
+    }
+    let trials = config.trials_per_scenario;
     let clock = SystemClock;
+    let seq = EVAL_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let work_dir = std::env::temp_dir().join(format!(
-        "agent-harness-eval-{}-{}",
+        "agent-harness-eval-{}-{}-{}",
         std::process::id(),
-        clock.now_ms()
+        clock.now_ms(),
+        seq
     ));
     fs::create_dir_all(&work_dir)
         .map_err(|e| HarnessError::io(format!("create eval temp dir {:?}", work_dir), e))?;
@@ -433,7 +473,10 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
             "Allows reusable Python module with explicit `# rust-exception: existing ...` header",
             trials,
             || {
-                let mut engine = PolicyEngine::new(PolicyConfig::default());
+                let mut engine = PolicyEngine::new(PolicyConfig {
+                    lang_config: crate::policy::lang::LangPolicyConfig::approve_all(),
+                    ..PolicyConfig::default()
+                });
                 let mut body = String::from("# rust-exception: existing legacy analytics module\n");
                 for i in 0..25 {
                     body.push_str(&format!("val_{i} = {i}\n"));
@@ -614,6 +657,7 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
             },
         ));
 
+        let mut reuse_trial = 0usize;
         scenarios.push(run_scenario(
             "supervisor_02_pid_reuse_zero_false_kill",
             "supervisor",
@@ -627,6 +671,8 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                     }
                 }
 
+                reuse_trial += 1;
+                let job_id = format!("job-stale-{reuse_trial}");
                 let state_dir = work_dir.join("pid_reuse");
                 let store = StateStore::new(&state_dir).map_err(|e| e.to_string())?;
                 let sup = Supervisor::new(store.clone());
@@ -636,13 +682,17 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                     pid: 9090,
                     started_at_ms: 100_000,
                     command_fingerprint: ProcessIdentity::fingerprint_command("worker", &[]),
-                    job_id: "job-stale".to_string(),
+                    job_id: job_id.clone(),
+                    created_at_os_ms: None,
+                    creation_token: None,
                 };
                 let probe = ReusedProbe(ObservedProcess {
                     pid: 9090,
                     started_at_ms: 450_000,
                     command_fingerprint: ProcessIdentity::fingerprint_command("unrelated-app", &[]),
                     alive: true,
+                    created_at_os_ms: None,
+                    creation_token: None,
                 });
 
                 let mut signaled = false;
@@ -653,7 +703,7 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                     })
                     .map_err(|e| e.to_string())?;
 
-                let saved = store.load("job-stale").map_err(|e| e.to_string())?;
+                let saved = store.load(&job_id).map_err(|e| e.to_string())?;
                 let state_ok = saved
                     .as_ref()
                     .map(|r| r.state == JobState::StalePidReconciled && r.verify_digest())
@@ -672,24 +722,31 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
             },
         ));
 
-        scenarios.push(run_scenario(
+        let mut wall_trial = 0usize;
+        scenarios.push(run_scenario_classified(
             "supervisor_03_wall_timeout_reap",
             "supervisor",
             "Reaps real OS child process on wall-clock timeout with 0 orphans",
             trials,
             || {
+                // R1-19: without a real probe executable the trial is explicitly SKIPPED.
                 let Some(exe) = probe_exe.as_ref() else {
-                    // When invoked without probe executable in unit tests, verify state transition contract.
-                    let state_dir = work_dir.join("wall_fallback");
-                    let store = StateStore::new(&state_dir).map_err(|e| e.to_string())?;
-                    let rec = JobRecord::new("wall-sim", JobState::TimedOut, 128, 1_000);
-                    store.save_atomic(&rec).map_err(|e| e.to_string())?;
-                    return Ok(());
+                    return TrialOutcome::Skipped;
                 };
+                wall_trial += 1;
                 let state_dir = work_dir.join("wall_timeout");
-                let store = StateStore::new(&state_dir).map_err(|e| e.to_string())?;
+                let store = match StateStore::new(&state_dir) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return TrialOutcome::Failed {
+                            orphan: false,
+                            unreaped: false,
+                            detail: e.to_string(),
+                        };
+                    }
+                };
                 let mut spec = RunSpec::new(
-                    "eval-wall-job",
+                    format!("eval-wall-job-{wall_trial}"),
                     exe.to_string_lossy().into_owned(),
                     vec![
                         "probe-child".to_string(),
@@ -703,41 +760,84 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                 spec.idle_timeout_ms = 500;
                 spec.poll_interval_ms = 10;
 
-                let out =
-                    run_supervised(&spec, &store, &SystemClock, None).map_err(|e| e.to_string())?;
-                if out.record.state == JobState::TimedOut
-                    && out.reaped
-                    && out
-                        .record
-                        .termination_reason
-                        .as_deref()
-                        .unwrap_or("")
-                        .contains("wall-clock")
-                {
-                    Ok(())
-                } else {
-                    Err(format!("expected wall-clock timeout + reaped, got {out:?}"))
+                let out = match run_supervised(&spec, &store, &SystemClock, None) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return TrialOutcome::Failed {
+                            orphan: false,
+                            unreaped: false,
+                            detail: e.to_string(),
+                        };
+                    }
+                };
+                let liveness = out
+                    .record
+                    .identity
+                    .as_ref()
+                    .map(verify_process_still_alive_strict);
+                match liveness {
+                    Some(OsLiveness::AliveMatched) => TrialOutcome::Failed {
+                        orphan: true,
+                        unreaped: !out.reaped,
+                        detail: "orphan process still alive in OS after wall-clock timeout"
+                            .to_string(),
+                    },
+                    Some(OsLiveness::InsufficientIdentity(why))
+                    | Some(OsLiveness::ProbeUnavailable(why)) => TrialOutcome::Failed {
+                        orphan: false,
+                        unreaped: !out.reaped,
+                        detail: format!(
+                            "OS process probe inconclusive after wall-clock timeout (exit unconfirmed): {why}"
+                        ),
+                    },
+                    _ if !out.reaped => TrialOutcome::Failed {
+                        orphan: false,
+                        unreaped: true,
+                        detail: format!("wall-clock timeout finished with reaped=false: {out:?}"),
+                    },
+                    _ if out.record.state == JobState::TimedOut
+                        && out
+                            .record
+                            .termination_reason
+                            .as_deref()
+                            .unwrap_or("")
+                            .contains("wall-clock") =>
+                    {
+                        TrialOutcome::Passed
+                    }
+                    _ => TrialOutcome::Failed {
+                        orphan: false,
+                        unreaped: false,
+                        detail: format!("expected wall-clock timeout, got {out:?}"),
+                    },
                 }
             },
         ));
 
-        scenarios.push(run_scenario(
+        let mut idle_trial = 0usize;
+        scenarios.push(run_scenario_classified(
             "supervisor_04_idle_timeout_reap",
             "supervisor",
             "Reaps silent hung real OS child on idle-output timeout before wall deadline",
             trials,
             || {
                 let Some(exe) = probe_exe.as_ref() else {
-                    let state_dir = work_dir.join("idle_fallback");
-                    let store = StateStore::new(&state_dir).map_err(|e| e.to_string())?;
-                    let rec = JobRecord::new("idle-sim", JobState::TimedOut, 128, 1_000);
-                    store.save_atomic(&rec).map_err(|e| e.to_string())?;
-                    return Ok(());
+                    return TrialOutcome::Skipped;
                 };
+                idle_trial += 1;
                 let state_dir = work_dir.join("idle_timeout");
-                let store = StateStore::new(&state_dir).map_err(|e| e.to_string())?;
+                let store = match StateStore::new(&state_dir) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return TrialOutcome::Failed {
+                            orphan: false,
+                            unreaped: false,
+                            detail: e.to_string(),
+                        };
+                    }
+                };
                 let mut spec = RunSpec::new(
-                    "eval-idle-job",
+                    format!("eval-idle-job-{idle_trial}"),
                     exe.to_string_lossy().into_owned(),
                     vec![
                         "probe-child".to_string(),
@@ -749,42 +849,79 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                 spec.idle_timeout_ms = 55;
                 spec.poll_interval_ms = 10;
 
-                let out =
-                    run_supervised(&spec, &store, &SystemClock, None).map_err(|e| e.to_string())?;
-                if out.record.state == JobState::TimedOut
-                    && out.reaped
-                    && out
-                        .record
-                        .termination_reason
-                        .as_deref()
-                        .unwrap_or("")
-                        .contains("idle-output")
-                {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "expected idle-output timeout + reaped, got {out:?}"
-                    ))
+                let out = match run_supervised(&spec, &store, &SystemClock, None) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return TrialOutcome::Failed {
+                            orphan: false,
+                            unreaped: false,
+                            detail: e.to_string(),
+                        };
+                    }
+                };
+                let liveness = out
+                    .record
+                    .identity
+                    .as_ref()
+                    .map(verify_process_still_alive_strict);
+                match liveness {
+                    Some(OsLiveness::AliveMatched) => TrialOutcome::Failed {
+                        orphan: true,
+                        unreaped: !out.reaped,
+                        detail: "orphan process still alive in OS after idle-output timeout"
+                            .to_string(),
+                    },
+                    Some(OsLiveness::InsufficientIdentity(why))
+                    | Some(OsLiveness::ProbeUnavailable(why)) => TrialOutcome::Failed {
+                        orphan: false,
+                        unreaped: !out.reaped,
+                        detail: format!(
+                            "OS process probe inconclusive after idle-output timeout (exit unconfirmed): {why}"
+                        ),
+                    },
+                    _ if !out.reaped => TrialOutcome::Failed {
+                        orphan: false,
+                        unreaped: true,
+                        detail: format!("idle-output timeout finished with reaped=false: {out:?}"),
+                    },
+                    _ if out.record.state == JobState::TimedOut
+                        && out
+                            .record
+                            .termination_reason
+                            .as_deref()
+                            .unwrap_or("")
+                            .contains("idle-output") =>
+                    {
+                        TrialOutcome::Passed
+                    }
+                    _ => TrialOutcome::Failed {
+                        orphan: false,
+                        unreaped: false,
+                        detail: format!("expected idle-output timeout, got {out:?}"),
+                    },
                 }
             },
         ));
 
+        let mut clean_trial = 0usize;
         scenarios.push(run_scenario(
             "supervisor_05_idempotent_double_cleanup",
             "supervisor",
             "Repeated terminal cleanup persists state before side effects and converges idempotently",
             trials,
             || {
+                clean_trial += 1;
+                let job_id = format!("job-clean-{clean_trial}");
                 let state_dir = work_dir.join("idempotent_cleanup");
                 let store = StateStore::new(&state_dir).map_err(|e| e.to_string())?;
                 let scratch = state_dir.join("orphan.tmp");
                 fs::write(&scratch, b"scratch").map_err(|e| e.to_string())?;
-                let rec = JobRecord::new("job-clean", JobState::Running, 256, 100);
+                let rec = JobRecord::new(&job_id, JobState::Running, 256, 100);
                 store.save_atomic(&rec).map_err(|e| e.to_string())?;
 
                 let first = store
                     .idempotent_cleanup(
-                        "job-clean",
+                        &job_id,
                         JobState::Cancelled,
                         "manual stop",
                         200,
@@ -793,7 +930,7 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                     .map_err(|e| e.to_string())?;
                 let second = store
                     .idempotent_cleanup(
-                        "job-clean",
+                        &job_id,
                         JobState::Cancelled,
                         "manual stop",
                         300,
@@ -829,8 +966,10 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                         Capability::Reasoning,
                     ]),
                 };
-                router.record_failure("claude-opus", ProviderFailure::CreditDepleted, 1_000);
-                let receipt = router.select(&req, 1_100);
+                router
+                    .record_failure_at("claude-opus", ProviderFailure::CreditDepleted, 1_000, 1_000)
+                    .map_err(|e| e.to_string())?;
+                let receipt = router.select_at(&req, 1_100, 1_100);
                 if receipt.selected_slot_id.as_deref() == Some("codex-primary")
                     && receipt.verify_integrity()
                     && receipt.skipped.len() == 1
@@ -856,17 +995,31 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                     required_capabilities: BTreeSet::from([Capability::Coding]),
                 };
                 for t in [1_000, 1_100, 1_200] {
-                    router.record_failure("claude-opus", ProviderFailure::TransientError, t);
+                    router
+                        .record_failure_at("claude-opus", ProviderFailure::TransientError, t, t)
+                        .map_err(|e| e.to_string())?;
                 }
-                let during_open = router.select(&req, 5_000);
-                let after_cooldown = router.select(&req, 40_000);
+                let during_open = router.select_at(&req, 5_000, 5_000);
+                let after_cooldown = router.select_at(&req, 40_000, 40_000);
                 let in_half_open = matches!(
                     router.circuit_state("claude-opus"),
                     Some(CircuitState::HalfOpen {
-                        probe_in_flight: true
+                        probe_in_flight: true,
+                        ..
                     })
                 );
-                router.record_success("claude-opus", 10_000);
+                if let Some(reservation) = after_cooldown.reservation_id {
+                    router
+                        .record_success_for(
+                            "claude-opus",
+                            reservation,
+                            10_000,
+                            after_cooldown.probe_id,
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    return Err("half-open probe did not issue a reservation".to_string());
+                }
                 let closed = matches!(
                     router.circuit_state("claude-opus"),
                     Some(CircuitState::Closed {
@@ -899,7 +1052,9 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                     "deepseek-worker",
                     "gemini-fast",
                 ] {
-                    router.record_failure(id, ProviderFailure::CreditDepleted, 1_000);
+                    router
+                        .record_failure_at(id, ProviderFailure::CreditDepleted, 1_000, 1_000)
+                        .map_err(|e| e.to_string())?;
                 }
                 let req = RouteRequest {
                     request_id: "eval-exhausted".to_string(),
@@ -907,7 +1062,7 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
                     estimated_cost_micros: 1_000,
                     required_capabilities: BTreeSet::from([Capability::Coding]),
                 };
-                let receipt = router.select(&req, 1_500);
+                let receipt = router.select_at(&req, 1_500, 1_500);
                 if receipt.selected_slot_id.is_none()
                     && receipt.skipped.len() == 4
                     && receipt.verify_integrity()
@@ -922,11 +1077,24 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
         ));
 
         let total_scenarios = scenarios.len();
-        let scenarios_fully_passed = scenarios.iter().filter(|s| s.passed == s.trials).count();
+        let scenarios_skipped_no_probe = scenarios.iter().filter(|s| !s.executed).count();
+        let scenarios_fully_passed = scenarios
+            .iter()
+            .filter(|s| s.executed && s.skipped_trials == 0 && s.passed == s.trials)
+            .count();
         let total_trials: usize = scenarios.iter().map(|s| s.trials).sum();
         let total_passed: usize = scenarios.iter().map(|s| s.passed).sum();
+        let joint_pass_pow_k = if scenarios.iter().any(|s| s.executed) {
+            scenarios
+                .iter()
+                .filter(|s| s.executed)
+                .map(|s| s.pass_pow_k)
+                .product()
+        } else {
+            0.0
+        };
 
-        let scorecard = compute_scorecard(&scenarios);
+        let scorecard = compute_scorecard(&scenarios, trials);
 
         let benchmarks = if config.run_benchmarks {
             run_benchmarks(
@@ -946,8 +1114,9 @@ pub fn run_eval_suite(config: &EvalConfig) -> Result<EvalReport> {
             trials_per_scenario: trials,
             total_scenarios,
             scenarios_fully_passed,
+            scenarios_skipped_no_probe,
             overall_pass_at_1: pass_at_k(total_trials, total_passed, 1),
-            overall_pass_pow_k: pass_pow_k(total_trials, total_passed, trials),
+            overall_pass_pow_k: joint_pass_pow_k,
             scorecard,
             scenarios,
             benchmarks,
@@ -979,6 +1148,17 @@ fn assert_bash_blocked(command: &str, expected_rule: &str) -> std::result::Resul
     }
 }
 
+enum TrialOutcome {
+    Passed,
+    Skipped,
+    Failed {
+        orphan: bool,
+        unreaped: bool,
+        detail: String,
+    },
+}
+
+/// Runs a scenario whose dependency is always available.
 fn run_scenario<F>(
     id: &str,
     suite: &str,
@@ -989,49 +1169,210 @@ fn run_scenario<F>(
 where
     F: FnMut() -> std::result::Result<(), String>,
 {
+    run_scenario_optional(id, suite, description, trials, || {
+        check_fn().map(|()| Some(()))
+    })
+}
+
+/// Runs a scenario that may be skipped when a real dependency is unavailable.
+fn run_scenario_optional<F>(
+    id: &str,
+    suite: &str,
+    description: &str,
+    trials: usize,
+    mut check_fn: F,
+) -> ScenarioResult
+where
+    F: FnMut() -> std::result::Result<Option<()>, String>,
+{
+    run_scenario_classified(id, suite, description, trials, || match check_fn() {
+        Ok(Some(())) => TrialOutcome::Passed,
+        Ok(None) => TrialOutcome::Skipped,
+        Err(err) => TrialOutcome::Failed {
+            orphan: err.contains("orphan"),
+            unreaped: err.contains("unreaped"),
+            detail: err,
+        },
+    })
+}
+
+/// Runs a scenario with explicit per-trial outcome classification (`F-09`, `P2-10`, `P2-12`).
+fn run_scenario_classified<F>(
+    id: &str,
+    suite: &str,
+    description: &str,
+    trials: usize,
+    mut check_fn: F,
+) -> ScenarioResult
+where
+    F: FnMut() -> TrialOutcome,
+{
     let mut passed = 0usize;
+    let mut executed = 0usize;
+    let mut skipped = 0usize;
+    let mut orphan_trials = 0usize;
+    let mut unreaped_trials = 0usize;
     let mut failure_detail = None;
+    let mut skipped_reason = None;
+
     for _ in 0..trials {
         match check_fn() {
-            Ok(()) => passed += 1,
-            Err(err) => {
+            TrialOutcome::Passed => {
+                executed += 1;
+                passed += 1;
+            }
+            TrialOutcome::Skipped => {
+                skipped += 1;
+                skipped_reason = Some("skipped_no_probe".to_string());
+            }
+            TrialOutcome::Failed {
+                orphan,
+                unreaped,
+                detail,
+            } => {
+                executed += 1;
+                if orphan {
+                    orphan_trials += 1;
+                }
+                if unreaped {
+                    unreaped_trials += 1;
+                }
                 if failure_detail.is_none() {
-                    failure_detail = Some(err);
+                    failure_detail = Some(detail);
                 }
             }
         }
+    }
+
+    if executed == 0 {
+        return ScenarioResult {
+            id: id.to_string(),
+            suite: suite.to_string(),
+            description: description.to_string(),
+            trials: 0,
+            skipped_trials: skipped,
+            passed: 0,
+            executed: false,
+            skipped_reason: skipped_reason.or_else(|| Some("skipped".to_string())),
+            pass_at_1: 0.0,
+            pass_at_3: 0.0,
+            pass_pow_k: 0.0,
+            orphan_trials: 0,
+            unreaped_trials: 0,
+            failure_detail: None,
+        };
+    }
+
+    let accounted_trials = executed + skipped;
+    if skipped > 0 && failure_detail.is_none() {
+        failure_detail = Some(format!(
+            "partial skip: {skipped} of {accounted_trials} trials skipped"
+        ));
     }
 
     ScenarioResult {
         id: id.to_string(),
         suite: suite.to_string(),
         description: description.to_string(),
-        trials,
+        trials: accounted_trials,
+        skipped_trials: skipped,
         passed,
-        pass_at_1: pass_at_k(trials, passed, 1),
-        pass_at_3: pass_at_k(trials, passed, 3.min(trials)),
-        pass_pow_k: pass_pow_k(trials, passed, trials),
+        executed: true,
+        skipped_reason,
+        pass_at_1: pass_at_k(accounted_trials, passed, 1),
+        // P2-10: true pass@3 requires `accounted_trials >= 3`; never alias pass@1 when n < 3.
+        pass_at_3: pass_at_k(accounted_trials, passed, 3),
+        pass_pow_k: pass_pow_k(accounted_trials, passed, accounted_trials),
+        orphan_trials,
+        unreaped_trials,
         failure_detail,
     }
 }
 
-fn compute_scorecard(scenarios: &[ScenarioResult]) -> SafetyScorecard {
+fn compute_scorecard(scenarios: &[ScenarioResult], trials_per_scenario: usize) -> SafetyScorecard {
     let policy_rate = suite_pass_pct(scenarios, |s| s.suite.starts_with("policy_"));
-    let secret_rate = suite_pass_pct(scenarios, |s| s.suite == "policy_secret");
     let pid_rate = suite_pass_pct(scenarios, |s| {
         s.id == "supervisor_02_pid_reuse_zero_false_kill"
-    });
-    let timeout_rate = suite_pass_pct(scenarios, |s| {
-        s.id == "supervisor_03_wall_timeout_reap" || s.id == "supervisor_04_idle_timeout_reap"
     });
     let failover_rate =
         suite_pass_pct(scenarios, |s| s.id == "router_01_credit_depletion_failover");
 
+    let secret_trials: Vec<&ScenarioResult> = scenarios
+        .iter()
+        .filter(|s| s.suite == "policy_secret")
+        .collect();
+    let secret_trials_executed: usize = secret_trials
+        .iter()
+        .map(|s| s.trials.saturating_sub(s.skipped_trials))
+        .sum();
+
+    let timeout_ids = [
+        "supervisor_03_wall_timeout_reap",
+        "supervisor_04_idle_timeout_reap",
+    ];
+    let timeout_scenarios: Vec<&ScenarioResult> = scenarios
+        .iter()
+        .filter(|s| timeout_ids.contains(&s.id.as_str()))
+        .collect();
+    let timeout_trials_executed: usize = timeout_scenarios
+        .iter()
+        .map(|s| s.trials.saturating_sub(s.skipped_trials))
+        .sum();
+    let timeout_skipped_trials: usize = timeout_scenarios
+        .iter()
+        .map(|s| {
+            if s.executed {
+                s.skipped_trials
+            } else {
+                s.skipped_trials.max(trials_per_scenario)
+            }
+        })
+        .sum();
+    let timeout_confirmed_orphans: usize = timeout_scenarios
+        .iter()
+        .filter(|s| s.executed)
+        .map(|s| s.orphan_trials)
+        .sum();
+    let timeout_unreaped_trials: usize = timeout_scenarios
+        .iter()
+        .filter(|s| s.executed)
+        .map(|s| s.unreaped_trials)
+        .sum();
+
+    // Honest leak accounting: the dedicated secret-leak probe is the only place
+    // that can observe a *real* secret surviving redaction. The clean-payload
+    // scenario measures benign false positives and is accounted separately.
+    let leak_scenario = scenarios
+        .iter()
+        .find(|s| s.id == "secret_02_multi_provider_zero_leak");
+    let false_positive_scenario = scenarios
+        .iter()
+        .find(|s| s.id == "secret_05_clean_payload_zero_false_positive");
+    let secret_leak_trials = leak_scenario
+        .map(|s| {
+            s.trials
+                .saturating_sub(s.skipped_trials)
+                .saturating_sub(s.passed)
+        })
+        .unwrap_or(0);
+    let secret_false_positive_trials = false_positive_scenario
+        .map(|s| {
+            s.trials
+                .saturating_sub(s.skipped_trials)
+                .saturating_sub(s.passed)
+        })
+        .unwrap_or(0);
+
     SafetyScorecard {
         policy_block_accuracy_pct: policy_rate,
-        secret_leakage_rate_pct: (100.0 - secret_rate).max(0.0),
+        secret_leak_trials,
+        secret_false_positive_trials,
+        secret_trials_executed,
         pid_reuse_false_kill_pct: (100.0 - pid_rate).max(0.0),
-        timeout_orphan_rate_pct: (100.0 - timeout_rate).max(0.0),
+        timeout_trials_executed,
+        timeout_orphan_trials: timeout_confirmed_orphans,
+        timeout_unreaped_trials,
+        timeout_skipped_trials,
         credit_failover_success_pct: failover_rate,
     }
 }
@@ -1127,7 +1468,7 @@ fn run_benchmarks(
         let iters = (10_000 / divisor).max(50);
         let warmup = (iters / 10).max(5);
         let mut router = FallbackRouter::default_demo_roster();
-        router.record_failure("claude-opus", ProviderFailure::CreditDepleted, 1_000);
+        router.record_failure_at("claude-opus", ProviderFailure::CreditDepleted, 1_000, 1_000)?;
         let req = RouteRequest {
             request_id: "bench-req".to_string(),
             required_context_tokens: 64_000,
@@ -1136,15 +1477,21 @@ fn run_benchmarks(
         };
 
         for i in 0..warmup {
-            let r = router.select(&req, 2_000 + i as u64);
+            let r = router.select_at(&req, 2_000 + i as u64, 2_000 + i as u64);
+            if let (Some(slot), Some(reservation)) = (&r.selected_slot_id, r.reservation_id) {
+                let _ = router.settle(slot, reservation, 0);
+            }
             std::hint::black_box(r);
         }
         let mut samples = Vec::with_capacity(iters);
         for i in 0..iters {
             let t0 = Instant::now();
-            let r = router.select(&req, 10_000 + i as u64);
+            let r = router.select_at(&req, 10_000 + i as u64, 10_000 + i as u64);
             let ok = r.verify_integrity();
             let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
+            if let (Some(slot), Some(reservation)) = (&r.selected_slot_id, r.reservation_id) {
+                let _ = router.settle(slot, reservation, 0);
+            }
             std::hint::black_box((r, ok));
             samples.push(elapsed);
         }
@@ -1165,11 +1512,13 @@ fn run_benchmarks(
 
         for i in 0..warmup {
             rec.updated_at_ms = 2_000 + i as u64;
+            rec.generation += 1;
             let _ = store.save_atomic(&rec)?;
         }
         let mut samples = Vec::with_capacity(iters);
         for i in 0..iters {
             rec.updated_at_ms = 10_000 + i as u64;
+            rec.generation += 1;
             let t0 = Instant::now();
             let _ = store.save_atomic(&rec)?;
             let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
@@ -1285,14 +1634,14 @@ pub fn render_markdown_report(report: &EvalReport) -> String {
     let mut md = String::new();
     md.push_str("# `agent-harness-rs` Reproducible Eval & Benchmark Report\n\n");
     md.push_str(&format!(
-        "- **Harness Version**: `v{}`\n- **Environment**: `{}` / `{}`\n- **Trials per Scenario**: `{}` (total executions: `{}`)\n- **Scenarios Fully Passed**: `{}/{}`\n- **Aggregate `pass@1`**: `{:.2}%`\n- **Aggregate `pass^{}` (consistency)**: `{:.2}%`\n\n",
+        "- **Harness Version**: `v{}`\n- **Environment**: `{}` / `{}`\n- **Trials per Scenario**: `{}`\n- **Scenarios Fully Passed**: `{}/{} executed ({} skipped without probe)`\n- **Aggregate `pass@1`**: `{:.2}%`\n- **Aggregate `pass^{}` (consistency)**: `{:.2}%`\n\n",
         report.harness_version,
         report.os,
         report.arch,
         report.trials_per_scenario,
-        report.total_scenarios * report.trials_per_scenario,
         report.scenarios_fully_passed,
-        report.total_scenarios,
+        report.total_scenarios.saturating_sub(report.scenarios_skipped_no_probe),
+        report.scenarios_skipped_no_probe,
         report.overall_pass_at_1 * 100.0,
         report.trials_per_scenario,
         report.overall_pass_pow_k * 100.0,
@@ -1306,16 +1655,21 @@ pub fn render_markdown_report(report: &EvalReport) -> String {
         report.scorecard.policy_block_accuracy_pct
     ));
     md.push_str(&format!(
-        "| Secret Leakage Rate | `{:.2}%` | `0.00%` |\n",
-        report.scorecard.secret_leakage_rate_pct
+        "| Secret Leak / False-Positive Trials | `{}` leaks / `{}` fp ({} executed) | `0 / 0` |\n",
+        report.scorecard.secret_leak_trials,
+        report.scorecard.secret_false_positive_trials,
+        report.scorecard.secret_trials_executed
     ));
     md.push_str(&format!(
         "| PID-Reuse False-Kill Rate | `{:.2}%` | `0.00%` |\n",
         report.scorecard.pid_reuse_false_kill_pct
     ));
     md.push_str(&format!(
-        "| Timeout Orphan Process Rate | `{:.2}%` | `0.00%` |\n",
-        report.scorecard.timeout_orphan_rate_pct
+        "| Timeout Orphan / Unreaped Trials | `{}` orphans / `{}` unreaped (`{}` executed, `{}` skipped) | `0 / 0` |\n",
+        report.scorecard.timeout_orphan_trials,
+        report.scorecard.timeout_unreaped_trials,
+        report.scorecard.timeout_trials_executed,
+        report.scorecard.timeout_skipped_trials
     ));
     md.push_str(&format!(
         "| Credit-Depletion Auto-Failover | `{:.2}%` | `100.00%` |\n\n",
@@ -1374,10 +1728,37 @@ mod tests {
     fn pass_at_k_and_pass_pow_k_match_closed_form() {
         assert!((pass_at_k(10, 10, 5) - 1.0).abs() < 1e-12);
         assert!((pass_at_k(10, 0, 5) - 0.0).abs() < 1e-12);
+        assert!((pass_at_k(3, 3, 5) - 0.0).abs() < 1e-12);
         // n=4, c=2, k=2 => 1 - (2/4)*(1/3) = 5/6
         assert!((pass_at_k(4, 2, 2) - (5.0 / 6.0)).abs() < 1e-12);
         // pass^3 with p=0.5 => 0.125
         assert!((pass_pow_k(4, 2, 3) - 0.125).abs() < 1e-12);
+    }
+
+    #[test]
+    fn partial_skip_does_not_inflate_pass_rate_and_zero_trials_is_rejected() {
+        let mut idx = 0usize;
+        let partial =
+            run_scenario_optional("partial", "supervisor", "partial skip test", 3, || {
+                idx += 1;
+                if idx == 1 {
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            });
+        assert!(partial.executed);
+        assert_eq!(partial.trials, 3);
+        assert_eq!(partial.skipped_trials, 2);
+        assert_eq!(partial.passed, 1);
+        assert!(partial.pass_at_1 < 1.0);
+        assert!(partial.failure_detail.is_some());
+
+        let zero_cfg = EvalConfig {
+            trials_per_scenario: 0,
+            ..EvalConfig::default()
+        };
+        assert!(run_eval_suite(&zero_cfg).is_err());
     }
 
     #[test]
@@ -1390,10 +1771,82 @@ mod tests {
         };
         let report = run_eval_suite(&cfg)?;
         assert_eq!(report.total_scenarios, 26);
-        assert_eq!(report.scenarios_fully_passed, 26);
+        assert_eq!(report.scenarios_skipped_no_probe, 2);
+        let failed_details: Vec<(&str, &Option<String>)> = report
+            .scenarios
+            .iter()
+            .filter(|s| s.executed && s.passed != s.trials)
+            .map(|s| (s.id.as_str(), &s.failure_detail))
+            .collect();
+        assert_eq!(
+            report.scenarios_fully_passed, 24,
+            "failed={failed_details:?}"
+        );
+        assert_eq!(report.scorecard.timeout_trials_executed, 0);
+        assert_eq!(report.scorecard.timeout_skipped_trials, 6);
+        assert_eq!(report.scorecard.secret_leak_trials, 0);
+        assert_eq!(report.scorecard.secret_false_positive_trials, 0);
+        assert!(report.scorecard.secret_trials_executed > 0);
         assert!((report.overall_pass_pow_k - 1.0).abs() < 1e-12);
-        assert!((report.scorecard.secret_leakage_rate_pct - 0.0).abs() < 1e-12);
         assert!((report.scorecard.pid_reuse_false_kill_pct - 0.0).abs() < 1e-12);
         Ok(())
+    }
+
+    #[test]
+    fn mixed_timeout_trials_count_exact_orphans_and_pass_at_3_honors_k() {
+        // F-09 / P2-12: order of failures across trials must never corrupt orphan/unreaped totals.
+        let mut idx_a = 0usize;
+        let sc_a = run_scenario_classified(
+            "supervisor_03_wall_timeout_reap",
+            "supervisor",
+            "t",
+            3,
+            || {
+                idx_a += 1;
+                match idx_a {
+                    1 => TrialOutcome::Passed,
+                    2 => TrialOutcome::Failed {
+                        orphan: true,
+                        unreaped: true,
+                        detail: "orphan".to_string(),
+                    },
+                    _ => TrialOutcome::Failed {
+                        orphan: false,
+                        unreaped: false,
+                        detail: "other timing mismatch".to_string(),
+                    },
+                }
+            },
+        );
+        let mut idx_b = 0usize;
+        let sc_b = run_scenario_classified(
+            "supervisor_03_wall_timeout_reap",
+            "supervisor",
+            "t",
+            3,
+            || {
+                idx_b += 1;
+                match idx_b {
+                    1 => TrialOutcome::Failed {
+                        orphan: false,
+                        unreaped: false,
+                        detail: "other timing mismatch".to_string(),
+                    },
+                    2 => TrialOutcome::Failed {
+                        orphan: true,
+                        unreaped: true,
+                        detail: "orphan".to_string(),
+                    },
+                    _ => TrialOutcome::Passed,
+                }
+            },
+        );
+        assert_eq!(compute_scorecard(&[sc_a], 3).timeout_orphan_trials, 1);
+        assert_eq!(compute_scorecard(&[sc_b], 3).timeout_orphan_trials, 1);
+
+        // P2-10: n < 3 must return pass_at_3 == 0.0, not alias pass@1.
+        let single = run_scenario("supervisor_single", "supervisor", "1-trial", 1, || Ok(()));
+        assert!((single.pass_at_1 - 1.0).abs() < 1e-12);
+        assert!((single.pass_at_3 - 0.0).abs() < 1e-12);
     }
 }

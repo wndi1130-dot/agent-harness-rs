@@ -67,9 +67,25 @@ fn redact_and_route_cli_work_end_to_end() -> Result<(), Box<dyn std::error::Erro
         .output()?;
     assert!(redact_out.status.success());
     let redact_json: Value = serde_json::from_slice(&redact_out.stdout)?;
-    let text = redact_json["redacted"].as_str().unwrap_or("");
+    let text = redact_json["redacted"]
+        .as_str()
+        .ok_or("missing `redacted` string in redact CLI JSON output")?;
     assert!(!text.contains("sk-ant-TEST_FAKE"));
     assert!(!text.contains("alice"));
+
+    // R4-09 (R7): Unclosed/malformed JSON input MUST fail closed on CLI (`redact --json`) and NEVER leak input.
+    let bad_redact = Command::new(bin())
+        .args(["redact", "--json", "--input", r#"{"\u0070in":12345678"#])
+        .output()?;
+    assert!(
+        !bad_redact.status.success(),
+        "truncated/malformed JSON redact MUST exit non-zero"
+    );
+    let bad_stdout = String::from_utf8_lossy(&bad_redact.stdout);
+    assert!(
+        !bad_stdout.contains("12345678"),
+        "truncated redact stdout must never contain raw secret: {bad_stdout}"
+    );
 
     let route_out = Command::new(bin())
         .args(["route", "--deplete-slot", "claude-opus"])
@@ -114,5 +130,110 @@ fn eval_cli_writes_markdown_and_json_artifacts() -> Result<(), Box<dyn std::erro
     assert_eq!(report["scenarios_fully_passed"], 26);
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn hook_cli_internal_error_emits_block_and_exits_2() -> Result<(), Box<dyn std::error::Error>> {
+    let dir =
+        std::env::temp_dir().join(format!("agent-harness-cli-hook-err-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    // Regular file at --state-dir makes SessionStateStore creation fail internally.
+    let blocking_file = dir.join("not-a-dir");
+    fs::write(&blocking_file, b"file-blocks-state-dir")?;
+
+    let mut child = Command::new(bin())
+        .args(["hook", "--state-dir", &blocking_file.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(
+            br#"{"hook_event_name":"PreToolUse","session_id":"cli-err","tool_name":"Read","tool_input":{"file_path":"a.txt"}}"#,
+        )?;
+    }
+
+    let output = child.wait_with_output()?;
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "internal hook error must exit 2, stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(parsed["decision"], "block");
+    Ok(())
+}
+
+#[test]
+fn supervise_cli_enforces_ram_admission_budget() -> Result<(), Box<dyn std::error::Error>> {
+    let dir =
+        std::env::temp_dir().join(format!("agent-harness-cli-sup-ram-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    let out = Command::new(bin())
+        .args([
+            "supervise",
+            "--job-id",
+            "ram-deny-1",
+            "--state-dir",
+            &dir.to_string_lossy(),
+            "--total-ram-mb",
+            "4096",
+            "--free-ram-mb",
+            "600",
+            "--safety-floor-mb",
+            "512",
+            "--mem-mb",
+            "256",
+            "--",
+            bin(),
+            "probe-child",
+            "--sleep-ms",
+            "10",
+        ])
+        .output()?;
+
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "supervise CLI must exit 3 when RAM admission denies launch: stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(parsed["outcome"], "queue");
+    assert_eq!(parsed["deficit_mb"], 168);
+    assert_eq!(parsed["running_growth_headroom_mb"], 0);
+    Ok(())
+}
+
+#[test]
+fn probe_child_hold_until_removed_timeout_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let hold_path = std::env::temp_dir().join(format!(
+        "agent-harness-hold-timeout-{}.hold",
+        std::process::id()
+    ));
+    fs::write(&hold_path, b"hold\n")?;
+    let out = Command::new(bin())
+        .args([
+            "probe-child",
+            "--hold-until-removed",
+            &hold_path.to_string_lossy(),
+            "--sleep-ms",
+            "60",
+        ])
+        .output()?;
+    let _ = fs::remove_file(&hold_path);
+    assert!(
+        !out.status.success(),
+        "probe-child --hold-until-removed MUST fail closed when hold file still exists at cap (code={:?}, stderr={})",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }
