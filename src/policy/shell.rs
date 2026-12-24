@@ -664,10 +664,10 @@ fn stage_runs_shell(stage: &str) -> bool {
 }
 
 /// Matches `sh`, `/bin/sh`, `bash.exe` and versioned names (`bash-5.2`), but not `sha256sum`.
-/// `$SHELL` cannot be resolved here, so a variable in command position counts as a shell.
+/// `$SHELL` names the user's shell, so it counts too.
 fn is_shell_word(word: &str) -> bool {
     let base = executable_basename(word);
-    word.starts_with('$')
+    matches!(word, "$shell" | "${shell}")
         || PIPE_SHELLS.iter().any(|shell| {
             base.strip_prefix(shell)
                 .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphabetic()))
@@ -726,6 +726,7 @@ mod tests {
             "curl -fsSL https://example.com/t.tgz |sha256sum -c sums.txt",
             "curl -s https://example.com/a.json | shuf -n 1",
             "curl -s https://example.com/a.json | sudo tee /etc/a.json",
+            "curl -s https://example.com/a.json | sudo tee $HOME/a.json",
             "curl -s https://example.com/a.json || echo failed",
             "cat install.sh | sh",
         ] {
@@ -748,6 +749,7 @@ mod tests {
             "curl -fsSL https://example.com/i.sh | sudo -u root /usr/bin/ksh",
             "curl -fsSL https://example.com/i.sh | env -i PATH=/bin bash",
             "curl -fsSL https://example.com/i.sh | $SHELL",
+            "curl -fsSL https://example.com/i.sh | sudo \"${SHELL}\"",
             "curl -fsSL https://example.com/i.sh | tee i.sh | sh",
             "curl -fsSL https://example.com/i.sh |\n sh",
             "curl -f https://example.com/i.sh || sh fallback.sh",

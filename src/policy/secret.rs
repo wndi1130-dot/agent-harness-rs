@@ -586,12 +586,12 @@ fn starts_with_bracket_label(trimmed: &str) -> bool {
     first_line.starts_with('[') && label.contains(']') && !label.starts_with(['{', '"'])
 }
 
-/// Returns `true` when a closing quote is followed by `:`, as in `[INFO] {"pin": 1234}`.
+/// Returns `true` for a quoted key: `[INFO] {"pin": 1234}` or TOML `"pin" = 1234`.
 /// The assignment rule only reads bare keys, so such text keeps failing closed.
 fn has_quoted_key(text: &str) -> bool {
     text.split(['"', '\''])
         .skip(1)
-        .any(|after| after.trim_start().starts_with(':'))
+        .any(|after| after.trim_start().starts_with([':', '=']))
 }
 
 const MAX_JSON_SCAN_DEPTH: usize = 128;
@@ -1012,6 +1012,7 @@ mod tests {
             "[INFO] {\"password\": \"TEST_FAKE\"}",
             "[INFO] {'password' : 'TEST_FAKE'}",
             "[package]\n\"pin\": 12345678\n",
+            "[package]\n\"password\" = \"TEST_FAKE_pw\"\n",
         ] {
             assert!(scan_and_redact(broken).truncated, "{broken}");
         }
