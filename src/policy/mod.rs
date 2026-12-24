@@ -116,6 +116,7 @@ pub struct PolicyConfig {
     /// Per-task egress budget limits.
     pub egress_limits: EgressBudgetLimits,
     /// Explicit allowlist of additional read-only analysis tools considered safe.
+    /// A trailing `*` matches by prefix (`mcp__github__*`); a bare `*` matches nothing.
     #[serde(default)]
     pub allowed_tools: BTreeSet<String>,
     /// Operator-approved `rust-exception` grants for the language policy.
@@ -274,7 +275,8 @@ impl PolicyEngine {
                 input.hook_event_name,
                 "policy.unregistered_tool",
                 format!(
-                    "Fail-closed: tool `{}` is not in the registered taxonomy and is not allowlisted",
+                    "Fail-closed: tool `{0}` is not in the registered taxonomy and is not allowlisted \
+                     (the operator can permit it with `agent-harness hook --allow-tool {0}`)",
                     input.tool_name
                 ),
                 None,
@@ -913,10 +915,14 @@ fn classify_tool(tool_lower: &str, allowed_tools: &BTreeSet<String>) -> Option<T
     if EGRESS_TOOLS.contains(&tool_lower) {
         return Some(ToolKind::Egress);
     }
-    if allowed_tools
-        .iter()
-        .any(|tool| tool.trim().eq_ignore_ascii_case(tool_lower))
-    {
+    let allowed = allowed_tools.iter().any(|entry| {
+        let entry = entry.trim().to_ascii_lowercase();
+        match entry.strip_suffix('*') {
+            Some(prefix) => !prefix.is_empty() && tool_lower.starts_with(prefix),
+            None => entry == tool_lower,
+        }
+    });
+    if allowed {
         return Some(ToolKind::SafeAnalysis);
     }
     None
@@ -2322,6 +2328,35 @@ mod tests {
         let mut permissive = PolicyEngine::new(config);
         let allowed = permissive.evaluate(&input, 2);
         assert_eq!(allowed.decision, Decision::Allow);
+    }
+
+    #[test]
+    fn allowlist_matches_exact_names_and_trailing_star_prefixes() {
+        let allow = |entries: &[&str]| -> BTreeSet<String> {
+            entries.iter().map(|entry| (*entry).to_string()).collect()
+        };
+        let kind = |tool: &str, entries: &[&str]| classify_tool(tool, &allow(entries));
+        assert!(matches!(
+            kind("glob", &["Glob"]),
+            Some(ToolKind::SafeAnalysis)
+        ));
+        assert!(kind("globber", &["Glob"]).is_none());
+        assert!(matches!(
+            kind("mcp__x__get", &["mcp__x__*"]),
+            Some(ToolKind::SafeAnalysis)
+        ));
+        assert!(kind("mcp__y__get", &["mcp__x__*"]).is_none());
+        assert!(kind("glob", &["*"]).is_none());
+        // Allowlisting a registered tool never downgrades the checks of its own kind.
+        assert!(matches!(
+            kind("bash", &["Bash", "ba*"]),
+            Some(ToolKind::Shell)
+        ));
+        assert!(matches!(kind("write", &["Write"]), Some(ToolKind::Write)));
+        assert!(matches!(
+            kind("send_email", &["send_*"]),
+            Some(ToolKind::Dispatch)
+        ));
     }
 
     #[test]

@@ -69,6 +69,7 @@ fn cmd_hook(args: &[String]) -> Result<ExitCode, String> {
             if let Ok(json) = serde_json::to_string_pretty(&out) {
                 println!("{json}");
                 let _ = io::stdout().flush();
+                emit_block_stderr(&out);
                 Ok(exit_code)
             } else {
                 Ok(emit_hook_internal_block(
@@ -84,9 +85,26 @@ fn cmd_hook(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+/// Claude Code shows the model stderr, not stdout, when a hook exits 2. Without this line a
+/// blocked call looks like a hook that failed for no reason.
+fn emit_block_stderr(out: &HookOutput) {
+    if out.decision != Decision::Block {
+        return;
+    }
+    let reason = scan_and_redact(&out.reason)
+        .redacted
+        .replace(char::is_control, " ");
+    let _ = writeln!(
+        io::stderr(),
+        "agent-harness: blocked [{}] {reason}",
+        out.rule_id
+    );
+}
+
 fn evaluate_hook_cli(args: &[String], now_ms: u64) -> Result<(HookOutput, ExitCode), String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut approved_exceptions: BTreeSet<String> = BTreeSet::new();
+    let mut allowed_tools: BTreeSet<String> = BTreeSet::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -117,6 +135,20 @@ fn evaluate_hook_cli(args: &[String], now_ms: u64) -> Result<(HookOutput, ExitCo
                 }
                 approved_exceptions.insert(raw);
             }
+            "--allow-tool" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--allow-tool requires a tool name".to_string())?
+                    .trim();
+                let prefix = raw.strip_suffix('*').unwrap_or(raw);
+                if prefix.is_empty() || prefix.starts_with('-') || prefix.contains('*') {
+                    return Err(format!(
+                        "invalid `--allow-tool` value `{raw}` (expected a tool name, or a prefix ending in one `*`)"
+                    ));
+                }
+                allowed_tools.insert(raw.to_string());
+            }
             other => return Err(format!("unknown flag for `hook`: {other}")),
         }
         i += 1;
@@ -133,6 +165,7 @@ fn evaluate_hook_cli(args: &[String], now_ms: u64) -> Result<(HookOutput, ExitCo
         lang_config: LangPolicyConfig {
             approved_exception_categories: approved_exceptions,
         },
+        allowed_tools,
         ..PolicyConfig::default()
     };
 
@@ -183,6 +216,7 @@ fn emit_hook_internal_block(detail: &str, now_ms: u64) -> ExitCode {
         ),
     }
     let _ = io::stdout().flush();
+    emit_block_stderr(&out);
     ExitCode::from(2)
 }
 
@@ -789,6 +823,9 @@ fn print_usage() {
         "agent-harness {} — fail-closed policy guard, supervisor, router, and eval harness\n\n\
          USAGE:\n\
          \x20 agent-harness hook                                     Evaluate PreToolUse/PostToolUse JSON on stdin\n\
+         \x20     [--state-dir DIR]                                  Where per-session state is kept\n\
+         \x20     [--allow-tool NAME]...                             Permit a read-only tool; `mcp__x__*` matches by prefix\n\
+         \x20     [--allow-lang-exception user|existing|platform]    Accept that `# rust-exception:` header\n\
          \x20 agent-harness redact [--json] [--input TEXT]           Scan and redact secrets & personal paths\n\
          \x20 agent-harness route [--deplete-slot ID] [--context N]  Select fallback model slot + SHA-256 receipt\n\
          \x20 agent-harness supervise [OPTS] -- <PROGRAM> [ARGS...]  Run supervised process with timeout reaping\n\

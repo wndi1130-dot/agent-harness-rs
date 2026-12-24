@@ -117,6 +117,27 @@ echo '{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Bash","tool
 }
 ```
 
+To use it as a Claude Code hook, run `cargo install --path .` once and add this to `settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Write|Edit|Glob|Grep",
+        "hooks": [
+          { "type": "command", "command": "agent-harness hook --allow-tool Glob --allow-tool Grep" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- On a block the reason is also written to stderr, which is what Claude Code shows the model on exit code `2`.
+- Tools outside the built-in list are blocked. Permit read-only ones by name with `--allow-tool`; a trailing `*` matches a prefix. A prefix such as `mcp__github__*` also permits that server's write tools, so list read-only names one by one (`mcp__github__get_issue`). Naming a shell, write, or dispatch tool does not switch off its own checks.
+- A `# rust-exception: <category> <reason>` header only counts when the operator also passes `--allow-lang-exception <category>`.
+
 #### 2. Linear-Time Secret & Path Redaction
 
 ```bash
@@ -132,6 +153,7 @@ cargo run --quiet -- route --deplete-slot claude-opus --context 100000
 #### 4. Supervised Child Execution with Wall & Idle Timeouts
 
 ```bash
+cargo install --path .   # the supervised command below is `agent-harness` itself, so it must be on PATH
 cargo run --quiet -- supervise \
   --job-id worker-42 \
   --state-dir ./tmp-state \
