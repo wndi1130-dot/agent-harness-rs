@@ -35,6 +35,94 @@ fn hook_cli_blocks_destructive_command_with_exit_code_2() -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// Runs `agent-harness hook` and returns `(exit code, stdout JSON, stderr)`.
+fn run_hook(
+    args: &[&str],
+    tool_name: &str,
+    tool_input: Value,
+) -> Result<(Option<i32>, Value, String), Box<dyn std::error::Error>> {
+    let mut child = Command::new(bin())
+        .arg("hook")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let event = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "",
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+        });
+        // An argument error ends the process before it reads stdin.
+        let _ = stdin.write_all(event.to_string().as_bytes());
+    }
+    let output = child.wait_with_output()?;
+    Ok((
+        output.status.code(),
+        serde_json::from_slice(&output.stdout)?,
+        String::from_utf8(output.stderr)?,
+    ))
+}
+
+#[test]
+fn hook_cli_explains_a_block_on_stderr_and_stays_quiet_on_allow(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (code, json, stderr) = run_hook(
+        &[],
+        "Bash",
+        serde_json::json!({ "command": "git reset --hard HEAD~1" }),
+    )?;
+    assert_eq!(code, Some(2));
+    assert_eq!(json["decision"], "block");
+    assert!(
+        stderr.starts_with("agent-harness: blocked [shell_footgun.git_reset_hard] "),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+
+    let (code, _, stderr) = run_hook(
+        &[],
+        "Bash",
+        serde_json::json!({ "command": "git status --short" }),
+    )?;
+    assert_eq!(code, Some(0));
+    assert_eq!(stderr, "");
+    Ok(())
+}
+
+#[test]
+fn hook_cli_allow_tool_opens_only_the_named_tools() -> Result<(), Box<dyn std::error::Error>> {
+    let glob = || serde_json::json!({ "pattern": "**/*.rs" });
+    let (code, json, stderr) = run_hook(&[], "Glob", glob())?;
+    assert_eq!(code, Some(2));
+    assert_eq!(json["rule_id"], "policy.unregistered_tool");
+    assert!(stderr.contains("--allow-tool Glob"), "{stderr}");
+
+    let flags = ["--allow-tool", "Glob", "--allow-tool", "mcp__x__*"];
+    assert_eq!(run_hook(&flags, "Glob", glob())?.0, Some(0));
+    assert_eq!(run_hook(&flags, "mcp__x__get", glob())?.0, Some(0));
+    assert_eq!(run_hook(&flags, "mcp__y__get", glob())?.0, Some(2));
+
+    let reset = serde_json::json!({ "command": "git reset --hard" });
+    let (code, json, _) = run_hook(&["--allow-tool", "Bash"], "Bash", reset)?;
+    assert_eq!(code, Some(2));
+    assert_eq!(json["rule_id"], "shell_footgun.git_reset_hard");
+
+    for bad in [
+        &["--allow-tool"][..],
+        &["--allow-tool", ""],
+        &["--allow-tool", "*"],
+    ] {
+        let (code, json, stderr) = run_hook(bad, "Glob", glob())?;
+        assert_eq!(code, Some(2), "{bad:?}");
+        assert_eq!(json["rule_id"], "policy.hook_internal_error", "{bad:?}");
+        assert!(stderr.contains("--allow-tool"), "{stderr}");
+    }
+    Ok(())
+}
+
 #[test]
 fn hook_cli_fails_closed_on_malformed_json() -> Result<(), Box<dyn std::error::Error>> {
     let mut child = Command::new(bin())

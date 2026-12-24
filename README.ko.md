@@ -110,6 +110,7 @@ cargo run --quiet -- redact --json --input "token=sk-ant-TEST_FAKE_0000000000000
 cargo run --quiet -- route --deplete-slot claude-opus --context 100000
 
 # 4. 벽시계/유휴 타임아웃 감시 및 원자적 상태 저장 워커 실행
+cargo install --path .   # 아래에서 감시할 명령이 agent-harness 자신이라 PATH에 있어야 합니다
 cargo run --quiet -- supervise \
   --job-id worker-42 \
   --state-dir ./tmp-state \
@@ -117,6 +118,29 @@ cargo run --quiet -- supervise \
   --idle-ms 2000 \
   -- agent-harness probe-child --stdout "done" --exit-code 0
 ```
+
+#### Claude Code 훅으로 걸기
+
+`cargo install --path .`를 한 번 실행한 뒤 `settings.json`에 넣습니다.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Write|Edit|Glob|Grep",
+        "hooks": [
+          { "type": "command", "command": "agent-harness hook --allow-tool Glob --allow-tool Grep" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- 막을 때는 이유를 stderr에도 한 줄 씁니다. Claude Code는 종료 코드 `2`일 때 stderr를 모델에게 보여 줍니다.
+- 기본 목록에 없는 도구는 막습니다. 읽기 전용 도구는 `--allow-tool`로 이름을 적어 허용하고, 끝의 `*`는 앞부분 일치입니다(`mcp__github__*`). 셸·쓰기·전송 도구 이름을 적어도 그 도구의 검사는 꺼지지 않습니다.
+- `# rust-exception: <분류> <이유>` 머리말은 운영자가 `--allow-lang-exception <분류>`를 함께 줄 때만 통합니다.
 
 ---
 

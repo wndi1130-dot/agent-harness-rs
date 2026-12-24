@@ -569,8 +569,29 @@ fn find_json_sensitive_values(input: &str, out: &mut Vec<SpanReplacement>) -> bo
     // so all reachable sensitive spans are redacted, then fail closed on ANY scan truncation or
     // malformed JSON syntax including balanced-brace invalid inputs like `{"ok":true,}` (`R4-09`).
     let scan_truncated = collect_json_sensitive_spans(bytes, start, false, out);
-    let syntax_invalid = serde_json::from_str::<serde_json::Value>(trimmed).is_err();
-    scan_truncated || syntax_invalid
+    let syntax_valid = serde_json::from_str::<serde_json::Value>(trimmed).is_ok();
+    // `[package]` or `[INFO] ...` is not broken JSON. With no quoted key in the text there is
+    // nothing the JSON scan could have missed, and every other secret rule still runs over it.
+    if !syntax_valid && starts_with_bracket_label(trimmed) && !has_quoted_key(trimmed) {
+        return false;
+    }
+    scan_truncated || !syntax_valid
+}
+
+/// Returns `true` for TOML/INI sections and log prefixes: `[label]` closed on its first line.
+/// A label opening with `{` or `"`, or one that stays open, may be a cut-off JSON array.
+fn starts_with_bracket_label(trimmed: &str) -> bool {
+    let first_line = trimmed.lines().next().unwrap_or("");
+    let label = first_line.trim_start_matches(['[', ' ', '\t']);
+    first_line.starts_with('[') && label.contains(']') && !label.starts_with(['{', '"'])
+}
+
+/// Returns `true` when a closing quote is followed by `:`, as in `[INFO] {"pin": 1234}`.
+/// The assignment rule only reads bare keys, so such text keeps failing closed.
+fn has_quoted_key(text: &str) -> bool {
+    text.split(['"', '\''])
+        .skip(1)
+        .any(|after| after.trim_start().starts_with(':'))
 }
 
 const MAX_JSON_SCAN_DEPTH: usize = 128;
@@ -949,6 +970,51 @@ mod tests {
         assert!(!report.redacted.contains("TEST_FAKE_TOKEN_1234567890"));
         assert!(!report.redacted.contains("alice"));
         assert!(report.redacted.contains(":\\Users\\<USER>\\workspace\\app"));
+    }
+
+    #[test]
+    fn bracket_labels_are_scanned_as_text_not_refused_as_broken_json() {
+        for label in [
+            "[package]\nname = \"demo\"\n",
+            "[[bin]]\nname = \"demo\"\n",
+            "[target.'cfg(windows)'.dependencies]\n",
+            "[core]\nautocrlf = false\n",
+            "[*.{js,ts}]\nindent_size = 2\n",
+            "[INFO] started\n",
+            "[2026-12-24 10:00:00] started\n",
+        ] {
+            let clean = scan_and_redact(label);
+            assert!(!clean.truncated, "{label}");
+            assert!(!clean.has_findings(), "{label}");
+
+            let report = scan_and_redact(&format!(
+                "{label}token = \"sk-ant-TEST_FAKE_0000000000000000\"\npassword=TEST_FAKE_pw_1234\n"
+            ));
+            assert!(!report.truncated, "{label}");
+            assert!(
+                !report.redacted.contains("TEST_FAKE"),
+                "{}",
+                report.redacted
+            );
+        }
+    }
+
+    #[test]
+    fn broken_json_and_quoted_keys_after_a_label_are_still_refused() {
+        for broken in [
+            "[{\"password\": \"TEST_FAKE",
+            "[ {\"a\": 1},]",
+            "[\"a\", ",
+            "[[{\"password\": \"TEST_FAKE\"}",
+            "[1, {\"password\": \"TEST_FAKE",
+            "[\n  {\"password\": \"TEST_FAKE\"",
+            "{\"ok\":true,}",
+            "[INFO] {\"password\": \"TEST_FAKE\"}",
+            "[INFO] {'password' : 'TEST_FAKE'}",
+            "[package]\n\"pin\": 12345678\n",
+        ] {
+            assert!(scan_and_redact(broken).truncated, "{broken}");
+        }
     }
 
     #[test]
