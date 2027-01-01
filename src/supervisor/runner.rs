@@ -604,16 +604,21 @@ mod tests {
         Ok(())
     }
 
+    /// Lifetime of the sleeper child in the rollback test. Waiting it out is the
+    /// failure the test looks for, so the limit below is derived from it.
+    const ROLLBACK_CHILD_SECS: u64 = 60;
+
     fn assert_rollback_kills_after_spawn(job_id: &str) {
         // The probe binary is unavailable in unit tests, so use the OS `sleep`
         // equivalent available on this host; skip when neither exists.
+        let lifetime = ROLLBACK_CHILD_SECS.to_string();
         let (program, args) = if cfg!(windows) {
             (
                 "ping",
-                vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
+                vec!["-n".to_string(), lifetime, "127.0.0.1".to_string()],
             )
         } else {
-            ("sleep", vec!["30".to_string()])
+            ("sleep", vec![lifetime])
         };
 
         let dir = temp_dir("rollback");
@@ -625,9 +630,15 @@ mod tests {
         let result = run_supervised(&spec, &store, &SystemClock, None);
         // The post-spawn `save_atomic` fails (traversal id); the RAII guard must
         // kill + reap the child so this returns promptly instead of orphaning it
-        // and waiting out a 30s child lifetime.
+        // and waiting out the child's lifetime. The elapsed time also covers the OS
+        // creation probe, which starts PowerShell on Windows and can take several
+        // seconds on a busy machine, so the limit is half that lifetime.
         assert!(result.is_err(), "expected save failure for `{job_id}`");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(ROLLBACK_CHILD_SECS / 2),
+            "rollback for `{job_id}` took {elapsed:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
